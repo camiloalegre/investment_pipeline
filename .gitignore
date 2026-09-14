@@ -1,0 +1,25 @@
+# Entorno virtual
+venv/
+
+# Variables de entorno
+.env
+.env.gcp.yaml
+
+# Credenciales GCP
+credentials/
+*.json
+
+# Datos generados
+data/raw/
+data/processed/
+data/quality/
+
+# Python
+__pycache__/
+*.pyc
+
+# VSCode
+.vscode/
+
+# macOS
+.DS_Store
