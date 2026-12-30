@@ -761,3 +761,141 @@ ORDER BY publication_date DESC;
 - **BigQuery 404 Dataset not found in location US:** el dataset `investment_data` vive en `us-central1`. `BigQueryNewsRepository` auto-ajusta `self.location` al location real del dataset.
 - **HTTP 429 / Timeout del proveedor:** aumentar `NEWS_RATE_LIMIT_DELAY` o `NEWS_RETRY_BACKOFF_SECONDS`.
 - **Registros no insertados en reejecución:** comportamiento esperado por diseño idempotente (`MERGE` sobre `(news_id, symbol)`).
+
+---
+
+## Financial News Title Translation Pipeline (`financial-news-translation`)
+
+Proceso batch **independiente** encargado exclusivamente de traducir al español (`es`) el campo `title` de artículos únicos (`news_id`) en `investment_data.financial_news`, manteniendo intactos los títulos originales y sin traducir resúmenes.
+
+### Translation Architecture
+
+```mermaid
+flowchart LR
+    S[Cloud Scheduler<br/>30 20 * * * America/Bogota<br/>Pendiente de habilitar API] --> J[Cloud Run Job<br/>financial-news-translation]
+    J --> N[BigQuery: financial_news<br/>SELECT DISTINCT news_id]
+    J --> Q[BigQuery: translation_usage_monthly<br/>Reserva atómica transaccional]
+    J --> T[Google Cloud Translation v3 NMT<br/>Sin LLM / Sin Gemini]
+    T --> V[Translation Validator<br/>Tickers + cifras + HTML + vacíos]
+    V --> W[BigQuery MERGE<br/>financial_news_translations]
+```
+
+Entry point:
+
+```text
+python -m src.translation_main
+```
+
+### Provider, Free Tier & Strict Cost Control
+
+- **Proveedor:** Google Cloud Translation v3 estándar (**NMT**), invocando `POST https://translation.googleapis.com/v3/projects/{project}/locations/global:translateText` con `mimeType: "text/plain"`. **No utiliza LLM ni Gemini API.**
+- **Cuota gratuita publicada:** primeros **500.000 caracteres/mes** para NMT (aplicados como crédito mensual estándar de US\$10). Referencia: https://cloud.google.com/products/translate/pricing
+- **Límite operativo interno:** `TRANSLATION_MONTHLY_CHAR_LIMIT=450000` (margen de seguridad de 50.000 caracteres bajo la cuota gratuita). La configuración rechaza cualquier valor superior a `TRANSLATION_FREE_TIER_LIMIT` (500.000).
+- **Safety gate:** `TRANSLATION_ENABLED` tiene valor predeterminado `false`. No realiza llamadas externas hasta habilitar explícitamente `translate.googleapis.com` y fijar `TRANSLATION_ENABLED=true`.
+- **Contabilización persistente y resistente a concurrencia:** antes de cada llamada API, `BigQueryTranslationRepository.reserve_chars()` ejecuta una transacción BigQuery (`BEGIN TRANSACTION ... UPDATE ... COMMIT TRANSACTION`) sobre `translation_usage_monthly`:
+  - Verifica atómicamente `chars_used + chars_reserved + char_count <= LEAST(chars_limit, @chars_limit)`.
+  - Si se alcanza el límite, detiene el proceso (`STOPPED_QUOTA_LIMIT`), deja los artículos restantes pendientes y reanuda automáticamente en el siguiente período mensual `YYYY-MM` (UTC).
+  - En errores ambiguos (timeout / HTTP 5xx), contabiliza conservadoramente los caracteres como consumidos para nunca subestimar el gasto.
+  - En errores previos al procesamiento (HTTP 403 API deshabilitada, 400, etc.), libera la reserva sin cargarla a `chars_used`.
+
+### BigQuery Tables
+
+**1. `portfolio-camilo-alegre.investment_data.financial_news_translations`** (clave lógica única `news_id`, clustering por `translation_status, news_id`):
+
+| Campo | Tipo | Modo | Descripción |
+|---|---|---|---|
+| `news_id` | `STRING` | `REQUIRED` | ID único del artículo (clave lógica sin duplicar por ticker) |
+| `title_es` | `STRING` | `NULLABLE` | Título traducido al español (o original si `skipped` por estar en `es`) |
+| `translation_status` | `STRING` | `REQUIRED` | `pending`, `translated`, `skipped` o `failed` |
+| `translation_provider` | `STRING` | `NULLABLE` | `google_cloud_translate_nmt` |
+| `source_language` | `STRING` | `NULLABLE` | Idioma detectado/declarado |
+| `char_count` | `INT64` | `NULLABLE` | Caracteres contabilizados para este artículo |
+| `billing_period` | `STRING` | `NULLABLE` | Período UTC `YYYY-MM` |
+| `attempt_count` | `INT64` | `NULLABLE` | Número de intentos |
+| `translated_at` | `TIMESTAMP` | `NULLABLE` | Momento UTC de traducción exitosa |
+| `error_message` | `STRING` | `NULLABLE` | Motivo de error o de omisión (`skipped`) |
+| `ingested_at` | `TIMESTAMP` | `NULLABLE` | Timestamp UTC de creación del registro |
+| `updated_at` | `TIMESTAMP` | `REQUIRED` | Última actualización UTC |
+
+**2. `portfolio-camilo-alegre.investment_data.translation_usage_monthly`** (ledger mensual persistente):
+
+| Campo | Tipo | Modo | Descripción |
+|---|---|---|---|
+| `billing_period` | `STRING` | `REQUIRED` | Período mensual UTC `YYYY-MM` |
+| `provider` | `STRING` | `REQUIRED` | Proveedor |
+| `chars_used` | `INT64` | `REQUIRED` | Caracteres confirmados/conservadoramente consumidos |
+| `chars_reserved` | `INT64` | `REQUIRED` | Caracteres reservados en vuelo |
+| `chars_limit` | `INT64` | `REQUIRED` | Límite operativo aplicable |
+| `requests_count` | `INT64` | `REQUIRED` | Total de solicitudes enviadas |
+| `updated_at` | `TIMESTAMP` | `REQUIRED` | Última actualización UTC |
+
+### Translation Environment Variables
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `TRANSLATION_ENABLED` | `false` | Safety gate obligatorio para habilitar llamadas reales |
+| `TRANSLATION_PROVIDER` | `google_cloud_translate_nmt` | Proveedor (no admite LLM/Gemini) |
+| `TRANSLATION_LOCATION` | `global` | Ubicación de Cloud Translation v3 |
+| `TRANSLATION_TARGET_LANG` | `es` | Idioma destino |
+| `TRANSLATION_MONTHLY_CHAR_LIMIT` | `450000` | Límite operativo mensual |
+| `TRANSLATION_FREE_TIER_LIMIT` | `500000` | Cuota gratuita publicada |
+| `TRANSLATION_BATCH_SIZE` | `50` | Tamaño de lote lógico |
+| `TRANSLATION_MAX_ARTICLES_PER_RUN` | `500` | Máximo de artículos por ejecución |
+| `TRANSLATION_MAX_RETRIES` | `3` | Reintentos por errores transitorios (429/5xx/timeout) |
+| `TRANSLATION_MAX_FAILED_ATTEMPTS` | `3` | Máximo de reintentos automáticos por artículo fallido |
+| `BIGQUERY_TRANSLATIONS_TABLE` | `financial_news_translations` | Tabla destino de traducciones |
+| `BIGQUERY_TRANSLATION_USAGE_TABLE` | `translation_usage_monthly` | Tabla de control de cuota |
+
+### Execution & Tests
+
+```powershell
+# Tests unitarios (sin llamadas reales ni cargos)
+.\venv\Scripts\python.exe -m unittest test.test_translation_pipeline -v
+
+# Dry-run contra BigQuery real (no llama a Cloud Translation)
+.\venv\Scripts\python.exe -m src.translation_main --dry-run
+
+# Test de integración real (OPT-IN explícito, requiere API habilitada)
+$env:ALLOW_LIVE_TRANSLATION_TEST = "true"
+$env:TRANSLATION_ENABLED = "true"
+.\venv\Scripts\python.exe -m test.test_translation_integration
+```
+
+### Docker (`Dockerfile.translation`)
+
+```powershell
+docker build -f Dockerfile.translation -t us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-translation:v1.0.0 .
+
+# Ejecución segura en dry-run
+docker run --rm -e TRANSLATION_ENABLED=false -e GCP_PROJECT_ID=portfolio-camilo-alegre us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-translation:v1.0.0 python -m src.translation_main --dry-run
+```
+
+### Deployment & Recommended Schedule (Pendiente de habilitar `translate.googleapis.com`)
+
+> La API `translate.googleapis.com` **no está habilitada** en `portfolio-camilo-alegre`. No se ha activado automáticamente para respetar la restricción de no habilitar APIs sin autorización explícita.
+
+Una vez autorizado:
+1. Habilitar `translate.googleapis.com`.
+2. Crear Service Account dedicada (`financial-news-translator-sa`) con:
+   - `roles/bigquery.jobUser` (proyecto)
+   - `READER` en `financial_news` y `WRITER` en `financial_news_translations` / `translation_usage_monthly` (o `WRITER` en `investment_data`)
+   - `roles/cloudtranslate.user` (proyecto)
+3. Desplegar Cloud Run Job `financial-news-translation` en `us-central1` con `TRANSLATION_ENABLED=true`.
+4. Configurar Cloud Scheduler `financial-news-translation-daily-830pm` con `schedule="30 20 * * *"` (`America/Bogota`, 15 min después de `financial-news-daily-815pm`).
+
+### Validation SQL Query (Join Original + Translation)
+
+```sql
+SELECT
+    n.news_id,
+    n.symbol,
+    n.title AS title_original,
+    t.title_es,
+    t.translation_status,
+    n.published_at
+FROM `portfolio-camilo-alegre.investment_data.financial_news` n
+LEFT JOIN `portfolio-camilo-alegre.investment_data.financial_news_translations` t
+    ON t.news_id = n.news_id
+ORDER BY n.published_at DESC
+LIMIT 20;
+```
