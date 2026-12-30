@@ -573,3 +573,191 @@ El proyecto demuestra capacidades prácticas en:
 - Separación entre código, configuración, secretos y datos generados.
 
 Estas capacidades son relevantes para posiciones de Data Analyst, Data Engineer, Analytics Engineer y Cloud Data. El repositorio no demuestra actualmente CI/CD, infraestructura como código, monitoreo avanzado ni automatización verificable con Cloud Scheduler.
+
+---
+
+## Financial News Ingestion Pipeline
+
+A partir de esta actualización, el repositorio incluye un pipeline **independiente** para ingesta histórica e incremental de noticias financieras en BigQuery (`investment_data.financial_news`), diseñado para convivir sin fricción con el pipeline existente de `stock_prices` y preparar el consumo futuro desde `investment-ai-lab`.
+
+### News Architecture
+
+```mermaid
+flowchart LR
+    S[Cloud Scheduler<br/>15 20 * * * America/Bogota] --> J[Cloud Run Job<br/>financial-news-ingestion]
+    J --> R[Yahoo Finance RSS<br/>?s=TICKER]
+    R --> N[Normalizer & Ticker Resolver<br/>UTC + Canonical URL + SHA-256]
+    N --> V[NewsValidator & Deduplication<br/>news_id + symbol]
+    V --> ST[Staging Table<br/>TTL 1h]
+    ST --> M[BigQuery MERGE<br/>investment_data.financial_news]
+```
+
+Entry point:
+
+```text
+python -m src.news_main
+```
+
+### Provider Selection & Justification
+
+1. **Alpha Vantage `NEWS_SENTIMENT` (evaluado y descartado para v1):** se validó directamente con la API key existente y respondió `"This is a premium endpoint. You may subscribe to any of the premium plans..."`. No se adquirieron suscripciones.
+2. **Yahoo Finance RSS (`yahoo_finance_rss`, seleccionado):** gratuito, sin API key, sin tarjeta de crédito, devuelve URLs directas a los medios originales (a diferencia de los redirects ofuscados de Google News RSS), `guid` único por artículo, fechas RFC-2822 en UTC y resúmenes cortos seguros para indexación/RAG.
+
+**Limitaciones conocidas de `yahoo_finance_rss`:**
+- Cada consulta devuelve únicamente la ventana reciente (~15–20 titulares por símbolo); no admite rango histórico por query string. La ejecución diaria va acumulando el histórico en BigQuery.
+- No incluye puntuación de sentimiento nativa (`sentiment` y `sentiment_label` se almacenan como `NULL` para futuro enriquecimiento desde `investment-ai-lab` u otro proveedor).
+- Es un feed público no contractual; el cliente aplica `User-Agent`, timeout, delay entre símbolos y reintentos con backoff exponencial ante HTTP 429/5xx.
+- No almacena artículos completos protegidos por copyright (solo metadatos, enlace canónico y resumen breve).
+
+### BigQuery Schema (`portfolio-camilo-alegre.investment_data.financial_news`)
+
+- **Ubicación:** `us-central1`
+- **Particionamiento:** `DAY` por `published_at`
+- **Clustering:** `symbol`, `provider`
+- **Grano lógico:** una fila por `(news_id, symbol)` para optimizar consultas por ticker sin perder identidad multi-ticker.
+
+| Campo | Tipo | Modo | Descripción |
+|---|---|---|---|
+| `news_id` | `STRING` | `REQUIRED` | Hash SHA-256 determinístico (`provider + source_article_id`, o fallback `url + title + published_at`) |
+| `provider` | `STRING` | `REQUIRED` | Proveedor (`yahoo_finance_rss`) |
+| `source_article_id` | `STRING` | `NULLABLE` | Identificador original del proveedor (`guid`) |
+| `symbol` | `STRING` | `REQUIRED` | Ticker asociado |
+| `title` | `STRING` | `REQUIRED` | Titular normalizado |
+| `summary` | `STRING` | `NULLABLE` | Resumen breve limpio de HTML |
+| `source` | `STRING` | `NULLABLE` | Medio o dominio canónico |
+| `url` | `STRING` | `REQUIRED` | URL canónica sin parámetros de tracking |
+| `published_at` | `TIMESTAMP` | `REQUIRED` | Fecha/hora de publicación en UTC |
+| `category` | `STRING` | `NULLABLE` | Categoría opcional |
+| `language` | `STRING` | `NULLABLE` | Código ISO de idioma (ej. `en`) |
+| `sentiment` | `FLOAT64` | `NULLABLE` | Puntuación opcional de sentimiento |
+| `sentiment_label` | `STRING` | `NULLABLE` | Etiqueta opcional de sentimiento |
+| `ingestion_date` | `DATE` | `REQUIRED` | Fecha UTC de ingesta |
+| `ingested_at` | `TIMESTAMP` | `REQUIRED` | Timestamp UTC de ingesta |
+
+### Incremental Strategy & Deduplication
+
+- **Checkpoint por símbolo:** consulta `MAX(published_at)` en BigQuery filtrando por `symbol` y `provider`.
+- **Ventana de solapamiento (`NEWS_OVERLAP_MINUTES=120`):** resta 2 horas al último `published_at` para capturar publicaciones tardías sin perder registros.
+- **Deduplicación en batch:** elimina duplicados por `(news_id, symbol)` conservando el registro con el resumen más completo.
+- **Upsert idempotente (`MERGE`):** carga el batch en una tabla staging temporal (`TTL = 1 hora`), ejecuta `MERGE` por `(news_id, symbol)` insertando solo registros nuevos y actualizando únicamente si cambió contenido relevante, y elimina la tabla staging en `finally`.
+- Reejecutar la misma ventana no genera duplicados.
+
+### News Environment Variables
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `NEWS_PROVIDER` | `yahoo_finance_rss` | Proveedor de noticias |
+| `NEWS_SYMBOLS` | `SYMBOLS` / 8 tickers | Tickers separados por coma |
+| `NEWS_LOOKBACK_DAYS` | `7` | Ventana inicial en días cuando no hay checkpoint |
+| `NEWS_OVERLAP_MINUTES` | `120` | Solapamiento incremental en minutos |
+| `NEWS_MAX_RESULTS` | `50` | Límite de artículos por símbolo |
+| `NEWS_BATCH_SIZE` | `200` | Tamaño de lote para BigQuery |
+| `NEWS_REQUEST_TIMEOUT` | `15` | Timeout HTTP en segundos |
+| `NEWS_RATE_LIMIT_DELAY` | `0.5` | Pausa entre símbolos en segundos |
+| `NEWS_START_DATE` / `NEWS_END_DATE` | `None` | Rango ISO opcional para backfill/reejecución |
+| `GCP_PROJECT_ID` | `PROJECT_ID` | Proyecto GCP |
+| `BIGQUERY_DATASET` | `investment_data` | Dataset BigQuery |
+| `BIGQUERY_NEWS_TABLE` | `financial_news` | Tabla destino |
+| `BQ_LOCATION` | `us-central1` | Región BigQuery (autoajustada al dataset real) |
+| `NEWS_LOAD_TARGET` | `bigquery` | `bigquery`, `csv`, `all` o `none` |
+
+### Local Execution & Tests
+
+```powershell
+# Tests unitarios (sin llamadas externas)
+.\venv\Scripts\python.exe -m unittest test.test_news_pipeline -v
+
+# Test de integración real (Yahoo Finance RSS + BigQuery + idempotencia)
+.\venv\Scripts\python.exe -m test.test_news_integration
+
+# Ejecución local en modo dry-run
+.\venv\Scripts\python.exe -m src.news_main --symbols NVDA,AAPL --dry-run
+
+# Ejecución local cargando a BigQuery
+.\venv\Scripts\python.exe -m src.news_main
+```
+
+### Docker (`Dockerfile.news`)
+
+```powershell
+# Construir imagen (usuario no root appuser, sin .env ni credenciales)
+docker build -f Dockerfile.news -t us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-ingestion:v1.0.0 .
+
+# Probar localmente en modo dry-run
+docker run --rm -e NEWS_SYMBOLS=NVDA,MSFT -e NEWS_MAX_RESULTS=5 us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-ingestion:v1.0.0 python -m src.news_main --dry-run --load-target none
+
+# Publicar en Artifact Registry
+docker push us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-ingestion:v1.0.0
+```
+
+### GCP Deployment
+
+- **Artifact Registry:** `us-central1-docker.pkg.dev/portfolio-camilo-alegre/investment-pipeline/financial-news-ingestion:v1.0.0`
+- **Cloud Run Job:** `financial-news-ingestion` (`us-central1`, `1 vCPU`, `512Mi`, timeout `600s`, retries `2`)
+- **Service Account del Job:** `financial-news-sa@portfolio-camilo-alegre.iam.gserviceaccount.com`
+  - `roles/bigquery.jobUser` (proyecto)
+  - `WRITER` únicamente sobre el dataset `investment_data`
+- **Cloud Scheduler:** `financial-news-daily-815pm` (`us-central1`, `15 20 * * *`, `America/Bogota`)
+  - Autenticación OAuth usando `cloud-scheduler-invoker@portfolio-camilo-alegre.iam.gserviceaccount.com`
+  - Permiso `roles/run.invoker` exclusivamente sobre el Job `financial-news-ingestion`
+- **Secret Manager:** no requerido para `yahoo_finance_rss` (feed público sin API key). No se almacenaron secretos en código, Git ni Docker.
+
+```powershell
+# Ejecutar manualmente el Cloud Run Job
+gcloud run jobs execute financial-news-ingestion --region=us-central1 --project=portfolio-camilo-alegre --wait
+
+# Ver logs estructurados
+gcloud logging read "resource.type=cloud_run_job AND resource.labels.job_name=financial-news-ingestion" --project=portfolio-camilo-alegre --limit=20 --order=desc
+
+# Disparar manualmente el Scheduler
+gcloud scheduler jobs run financial-news-daily-815pm --location=us-central1 --project=portfolio-camilo-alegre
+```
+
+### Structured Observability
+
+Cada ejecución emite eventos JSON (`news_ingestion_started` y `news_ingestion_completed`) a `stdout` con: `execution_id`, `provider`, `symbols`, `window_start`, `window_end`, `fetched`, `filtered_out_window`, `valid`, `rejected`, `duplicates`, `inserted`, `updated`, `duration_seconds`, `errors` y `status`.
+
+### Cost Estimate
+
+- **Yahoo Finance RSS:** \$0/mes.
+- **BigQuery:** dentro del free tier (10 GB almacenamiento / 1 TB consultas mensuales; < 1 MB/mes estimado).
+- **Cloud Run Jobs:** ~20–30 s/día con 1 vCPU / 512Mi (~15 min/mes) → dentro del free tier de Cloud Run Jobs.
+- **Cloud Scheduler:** 1 job adicional (free tier incluye 3 jobs/mes en la cuenta) → \$0/mes si no se excede el cupo.
+- **Artifact Registry:** reutiliza el repositorio `investment-pipeline` existente (tarifa mínima por almacenamiento si supera 0.5 GB gratuitos).
+
+### Validation SQL Queries
+
+**Noticias recientes por ticker**
+```sql
+SELECT *
+FROM `portfolio-camilo-alegre.investment_data.financial_news`
+WHERE symbol = 'NVDA'
+ORDER BY published_at DESC
+LIMIT 20;
+```
+
+**Noticias dentro de un rango de fechas**
+```sql
+SELECT *
+FROM `portfolio-camilo-alegre.investment_data.financial_news`
+WHERE symbol = 'NVDA'
+  AND DATE(published_at) BETWEEN '2026-12-01' AND '2026-12-30'
+ORDER BY published_at DESC;
+```
+
+**Volumen de noticias por día**
+```sql
+SELECT
+    symbol,
+    DATE(published_at) AS publication_date,
+    COUNT(*) AS news_count
+FROM `portfolio-camilo-alegre.investment_data.financial_news`
+GROUP BY symbol, publication_date
+ORDER BY publication_date DESC;
+```
+
+### Troubleshooting
+
+- **BigQuery 404 Dataset not found in location US:** el dataset `investment_data` vive en `us-central1`. `BigQueryNewsRepository` auto-ajusta `self.location` al location real del dataset.
+- **HTTP 429 / Timeout del proveedor:** aumentar `NEWS_RATE_LIMIT_DELAY` o `NEWS_RETRY_BACKOFF_SECONDS`.
+- **Registros no insertados en reejecución:** comportamiento esperado por diseño idempotente (`MERGE` sobre `(news_id, symbol)`).
